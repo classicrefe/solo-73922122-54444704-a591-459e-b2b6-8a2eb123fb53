@@ -1,0 +1,11 @@
+.venv/
+.run/
+tests/
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+.git/
+.gitignore
+README.md
