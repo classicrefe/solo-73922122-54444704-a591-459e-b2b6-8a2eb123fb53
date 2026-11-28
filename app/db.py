@@ -88,6 +88,56 @@ CREATE TABLE IF NOT EXISTS arrangements (
 CREATE INDEX IF NOT EXISTS idx_arr_piece  ON arrangements(piece_id);
 CREATE INDEX IF NOT EXISTS idx_arr_slot   ON arrangements(slot_id);
 CREATE INDEX IF NOT EXISTS idx_arr_status ON arrangements(status);
+
+-- 播出交接单：值班时段 [start_sec, end_sec)，签发即冻结当时的明细。
+-- 同一时段可多次续签，后续单为补单并挂在原单（chain_root_no）下。
+CREATE TABLE IF NOT EXISTS handover_sheets (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    sheet_no          TEXT NOT NULL UNIQUE,        -- H0001...
+    start_sec         INTEGER NOT NULL,
+    end_sec           INTEGER NOT NULL,
+    issued_at         TEXT NOT NULL,
+    operator          TEXT,
+    is_supplement     INTEGER NOT NULL DEFAULT 0
+                      CHECK (is_supplement IN (0,1)),
+    parent_sheet_no   TEXT,                        -- 补单关联的原单号
+    previous_sheet_no TEXT,                        -- 同段上一张单（续签链）
+    chain_root_no     TEXT NOT NULL,               -- 同段续签链的原单号
+    sequence          INTEGER NOT NULL DEFAULT 1,  -- 原单=1，补单递增
+    CHECK (end_sec > start_sec)
+);
+
+CREATE INDEX IF NOT EXISTS idx_handover_period
+    ON handover_sheets(start_sec, end_sec);
+CREATE INDEX IF NOT EXISTS idx_handover_chain
+    ON handover_sheets(chain_root_no, id);
+-- 同一时段只能有一张原单，避免并发签发各建一张。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_handover_original_period
+    ON handover_sheets(start_sec, end_sec) WHERE is_supplement = 0;
+-- 同一续签链的序号唯一：并发续签只会有一张拿到该序号，其余重试后
+-- 看到已提交的补单，避免同一次续签分裂成两张。
+CREATE UNIQUE INDEX IF NOT EXISTS uq_handover_chain_sequence
+    ON handover_sheets(chain_root_no, sequence);
+
+CREATE TABLE IF NOT EXISTS handover_rows (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    sheet_no         TEXT NOT NULL REFERENCES handover_sheets(sheet_no),
+    chain_root_no    TEXT NOT NULL,
+    arrangement_id   INTEGER NOT NULL,
+    arrangement_code TEXT NOT NULL,
+    piece_id         TEXT NOT NULL,
+    -- 已裁剪到本段的实播起止秒（左闭右开）
+    actual_start     INTEGER NOT NULL,
+    actual_end       INTEGER NOT NULL,
+    report_kind      TEXT NOT NULL,
+    is_full          INTEGER NOT NULL,
+    reported_at      TEXT,
+    -- 同一续签链内同一回报只收录一次（并发签发/重复续签的安全网）
+    UNIQUE (chain_root_no, arrangement_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_handover_rows_sheet
+    ON handover_rows(sheet_no, id);
 """
 
 

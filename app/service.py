@@ -1,6 +1,8 @@
 """Domain rules: registration, scheduling, claiming and play reports."""
 from __future__ import annotations
 
+import sqlite3
+import time
 import uuid
 from typing import Any, Optional
 
@@ -352,6 +354,261 @@ def makeup_report(arrangement_code: str, piece_id: str,
                 409, f"安排 {arrangement_code} 当前状态 {row['status']}，无法回报")
         return _apply_report(conn, row, "makeup", piece_id,
                              actual_start, actual_end)
+
+
+# ---------------------------------------------------------------- handover sheets
+
+def _handover_row_view(row) -> dict[str, Any]:
+    return {
+        "arrangement_id": row["arrangement_id"],
+        "arrangement_code": row["arrangement_code"],
+        "piece_id": row["piece_id"],
+        "report_kind": row["report_kind"],
+        # 已裁剪到本段内的实播起止秒（半开区间）
+        "actual_start": row["actual_start"],
+        "actual_end": row["actual_end"],
+        "played_seconds": row["actual_end"] - row["actual_start"],
+        "is_full": bool(row["is_full"]),
+        "reported_at": row["reported_at"],
+    }
+
+
+def _handover_detail(conn, sheet_no: str,
+                     created: Optional[bool] = None) -> dict[str, Any]:
+    sheet = conn.execute(
+        "SELECT * FROM handover_sheets WHERE sheet_no = ?", (sheet_no,)
+    ).fetchone()
+    if sheet is None:
+        raise HTTPException(404, f"交接单 {sheet_no} 不存在")
+    rows = conn.execute(
+        "SELECT * FROM handover_rows WHERE sheet_no = ? ORDER BY id",
+        (sheet_no,),
+    ).fetchall()
+    detail: dict[str, Any] = {
+        "sheet_no": sheet["sheet_no"],
+        "start_sec": sheet["start_sec"],
+        "end_sec": sheet["end_sec"],
+        "issued_at": sheet["issued_at"],
+        "operator": sheet["operator"],
+        "is_supplement": bool(sheet["is_supplement"]),
+        "parent_sheet_no": sheet["parent_sheet_no"],
+        "previous_sheet_no": sheet["previous_sheet_no"],
+        "chain_root_no": sheet["chain_root_no"],
+        "sequence": sheet["sequence"],
+        "row_count": len(rows),
+        "rows": [_handover_row_view(r) for r in rows],
+    }
+    if created is not None:
+        detail["created"] = created
+    return detail
+
+
+def _collect_handover_reports(conn, start_sec: int, end_sec: int,
+                              chain_root_no: Optional[str]):
+    """本段内、尚未进入该续签链、且此刻已落库的回报。
+
+    回报区间与签发时段按半开区间取交集；交集为空的不收。
+    事务快照本身就界定了“签发前已落库”：签发提交之后才到的回报
+    会留在下一次同段续签时收录。
+    """
+    return conn.execute(
+        """
+        SELECT a.id AS arrangement_id, a.code AS arrangement_code,
+               a.piece_id, a.report_kind, a.actual_start, a.actual_end,
+               a.is_full, a.reported_at
+        FROM arrangements a
+        WHERE a.report_kind IS NOT NULL
+          AND a.actual_start IS NOT NULL
+          AND a.actual_end IS NOT NULL
+          AND a.actual_start < ?
+          AND ? < a.actual_end
+          AND NOT EXISTS (
+              SELECT 1 FROM handover_rows r
+              WHERE r.chain_root_no = ? AND r.arrangement_id = a.id
+          )
+        ORDER BY a.actual_start, a.id
+        """,
+        (end_sec, start_sec, chain_root_no),
+    ).fetchall()
+
+
+def _insert_handover_sheet(conn, start_sec: int, end_sec: int,
+                           operator: Optional[str], is_supplement: bool,
+                           parent_sheet_no: Optional[str],
+                           previous_sheet_no: Optional[str],
+                           chain_root_no: Optional[str],
+                           sequence: int) -> str:
+    # 先占自增 id，再据 id 生成稳定单号 H0001...
+    tmp_no = "TMP-" + uuid.uuid4().hex
+    cur = conn.execute(
+        """
+        INSERT INTO handover_sheets
+            (sheet_no, start_sec, end_sec, issued_at, operator,
+             is_supplement, parent_sheet_no, previous_sheet_no,
+             chain_root_no, sequence)
+        VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?, ?, ?, ?, ?, ?)
+        """,
+        (tmp_no, start_sec, end_sec, operator, 1 if is_supplement else 0,
+         parent_sheet_no, previous_sheet_no,
+         chain_root_no or tmp_no, sequence),
+    )
+    sheet_id = cur.lastrowid
+    sheet_no = f"H{sheet_id:04d}"
+    root = chain_root_no if is_supplement else sheet_no
+    conn.execute(
+        "UPDATE handover_sheets SET sheet_no = ?, chain_root_no = ? "
+        "WHERE id = ?", (sheet_no, root, sheet_id))
+    return sheet_no
+
+
+def _insert_handover_rows(conn, sheet_no: str, chain_root_no: str,
+                          start_sec: int, end_sec: int,
+                          candidates) -> int:
+    for r in candidates:
+        clipped_start = max(start_sec, r["actual_start"])
+        clipped_end = min(end_sec, r["actual_end"])
+        if clipped_end <= clipped_start:
+            continue
+        conn.execute(
+            """
+            INSERT INTO handover_rows
+                (sheet_no, chain_root_no, arrangement_id, arrangement_code,
+                 piece_id, actual_start, actual_end, report_kind, is_full,
+                 reported_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (sheet_no, chain_root_no, r["arrangement_id"],
+             r["arrangement_code"], r["piece_id"], clipped_start, clipped_end,
+             r["report_kind"], r["is_full"], r["reported_at"]),
+        )
+    return conn.execute(
+        "SELECT COUNT(*) FROM handover_rows WHERE sheet_no = ?", (sheet_no,)
+    ).fetchone()[0]
+
+
+def issue_handover(start_sec: int, end_sec: int,
+                   operator: Optional[str] = None) -> dict[str, Any]:
+    """签发交接单：[start_sec, end_sec)。
+
+    - 未签过的时段签发原单（可以为空单）
+    - 起止秒与已签单完全相同的视为续签，只收录该续签链里尚未入单的
+      回报；有新增才发关联原单的补单，没有新增则不重复发单
+    - 其他与已签时段重叠的请求一律退回
+    """
+    if start_sec < 0 or end_sec <= start_sec:
+        raise HTTPException(
+            400,
+            f"非法交接时段 [{start_sec},{end_sec})，需 start_sec >= 0 且 end_sec > start_sec")
+
+    # 单进程内由 WRITE_LOCK 串行；多进程部署时唯一索引兜底，冲突即重试，
+    # 重试会看到已提交的同段单并转为续签/无新增，绝不会重复收录回报。
+    for attempt in range(5):
+        try:
+            return _issue_handover_tx(start_sec, end_sec, operator)
+        except sqlite3.IntegrityError:
+            if attempt == 4:
+                raise HTTPException(
+                    409, "同一时段正在并发签发，请稍后重试")
+            time.sleep(0.01 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
+def _issue_handover_tx(start_sec: int, end_sec: int,
+                       operator: Optional[str]) -> dict[str, Any]:
+    with write_conn() as conn:
+        same_period = conn.execute(
+            "SELECT * FROM handover_sheets WHERE start_sec = ? AND end_sec = ? "
+            "AND is_supplement = 0 ORDER BY id LIMIT 1", (start_sec, end_sec),
+        ).fetchone()
+
+        if same_period is None:
+            overlap = conn.execute(
+                """
+                SELECT * FROM handover_sheets
+                WHERE start_sec < ? AND ? < end_sec
+                ORDER BY id LIMIT 1
+                """,
+                (end_sec, start_sec),
+            ).fetchone()
+            if overlap is not None:
+                raise HTTPException(
+                    409,
+                    f"时段 [{start_sec},{end_sec}) 与已签交接单 "
+                    f"{overlap['sheet_no']} 的时段 "
+                    f"[{overlap['start_sec']},{overlap['end_sec']}) 重叠；"
+                    "只有起止秒完全相同才算续签")
+
+        if same_period is not None:
+            chain_root = same_period["chain_root_no"]
+            latest = conn.execute(
+                "SELECT * FROM handover_sheets WHERE chain_root_no = ? "
+                "ORDER BY id DESC LIMIT 1", (chain_root,),
+            ).fetchone()
+            # 续签：只收该链里尚未入单、且此刻已在库的回报
+            candidates = _collect_handover_reports(
+                conn, start_sec, end_sec, chain_root)
+            if not candidates:
+                detail = _handover_detail(conn, latest["sheet_no"])
+                detail["created"] = False
+                detail["new_row_count"] = 0
+                detail["note"] = "该时段无新增回报，未发补单；返回最新交接单"
+                return detail
+            sheet_no = _insert_handover_sheet(
+                conn, start_sec, end_sec, operator, True,
+                parent_sheet_no=chain_root,
+                previous_sheet_no=latest["sheet_no"],
+                chain_root_no=chain_root,
+                sequence=(latest["sequence"] or 0) + 1,
+            )
+            _insert_handover_rows(conn, sheet_no, chain_root,
+                                  start_sec, end_sec, candidates)
+            detail = _handover_detail(conn, sheet_no, created=True)
+            detail["new_row_count"] = detail["row_count"]
+            return detail
+
+        # 新时段：签发原单（即使没有回报也可为空单）
+        sheet_no = _insert_handover_sheet(
+            conn, start_sec, end_sec, operator, False,
+            parent_sheet_no=None, previous_sheet_no=None,
+            chain_root_no=None, sequence=1,
+        )
+        candidates = _collect_handover_reports(
+            conn, start_sec, end_sec, sheet_no)
+        _insert_handover_rows(conn, sheet_no, sheet_no,
+                              start_sec, end_sec, candidates)
+        detail = _handover_detail(conn, sheet_no, created=True)
+        detail["new_row_count"] = detail["row_count"]
+        return detail
+
+
+def get_handover(sheet_no: str) -> dict[str, Any]:
+    with read_conn() as conn:
+        return _handover_detail(conn, sheet_no)
+
+
+def list_handovers(start_sec: Optional[int] = None,
+                   end_sec: Optional[int] = None) -> list[dict[str, Any]]:
+    with read_conn() as conn:
+        sql = ("SELECT s.*, (SELECT COUNT(*) FROM handover_rows r "
+               "WHERE r.sheet_no = s.sheet_no) AS row_count "
+               "FROM handover_sheets s")
+        clauses, params = [], []
+        if start_sec is not None:
+            clauses.append("s.start_sec = ?")
+            params.append(start_sec)
+        if end_sec is not None:
+            clauses.append("s.end_sec = ?")
+            params.append(end_sec)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY s.id"
+        rows = conn.execute(sql, params).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["is_supplement"] = bool(d["is_supplement"])
+            out.append(d)
+        return out
 
 
 # ---------------------------------------------------------------- queries

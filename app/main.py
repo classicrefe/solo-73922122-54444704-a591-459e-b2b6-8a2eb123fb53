@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Response
 
 from . import service
 from .db import init_db
-from .models import (ArrangeIn, FirstReportIn, MakeupReportIn,
+from .models import (ArrangeIn, FirstReportIn, HandoverIn, MakeupReportIn,
                      PieceIn, SlotsIn)
 
 app = FastAPI(
@@ -18,7 +18,14 @@ app = FastAPI(
         "- 补播回报凭已领的**安排号**\n"
         "- 同一安排只接受一次回报，改报/重报拒收\n"
         "- 一次连续播足片长才算完播；报短后原空档仍占用、片可再排\n"
-        "- 补排可替换**未领**安排，每档一条，短片优先、最佳适配"
+        "- 补排可替换**未领**安排，每档一条，短片优先、最佳适配\n\n"
+        "交接单：\n\n"
+        "- 值班时段左闭右开 `[start_sec, end_sec)`；只有起止秒完全相同才算续签，"
+        "否则与已签时段重叠即退回\n"
+        "- 明细按首播/补播回报的实播时间入单（报短也记），每行给出安排号、"
+        "片号与落在本段的实播起止秒\n"
+        "- 原单可以为空；同段续签仅在有新增回报时发关联原单的补单\n"
+        "- 签发事务与回报共用写锁：签发后才到的回报留待该段下次续签"
     ),
     version="1.0.0",
 )
@@ -88,6 +95,38 @@ def makeup_report(body: MakeupReportIn):
     """补播回报（凭已领的安排号）。报短后原空档仍算已用，片可再排。"""
     return service.makeup_report(body.arrangement_code, body.piece_id,
                                  body.actual_start, body.actual_end)
+
+
+# ---------- 交接单 ----------
+
+@app.post("/handovers", status_code=201, tags=["交接单"])
+def issue_handover(body: HandoverIn, response: Response):
+    """签发交接单（值班时段左闭右开）。
+
+    - 新时段：签发原单，可收 0 条明细（空单）
+    - 起止秒与已签单完全相同：续签，只收录本段尚未入单、且此刻已落库的
+      回报；有新增才发关联原单的补单（201），无新增返回最新单（200）
+    - 其他与已签时段重叠：409 退回
+    """
+    result = service.issue_handover(body.start_sec, body.end_sec, body.operator)
+    if result.get("created") is False:
+        response.status_code = 200
+    return result
+
+
+@app.get("/handovers", tags=["交接单"])
+def list_handovers(
+    start_sec: Optional[int] = Query(None, description="按时段起始秒过滤"),
+    end_sec: Optional[int] = Query(None, description="按时段结束秒过滤"),
+):
+    """交接单列表（可按完整时段过滤，含续签补单）。"""
+    return service.list_handovers(start_sec, end_sec)
+
+
+@app.get("/handovers/{sheet_no}", tags=["交接单"])
+def get_handover(sheet_no: str):
+    """接班人凭单号查询交接单及其冻结的明细（重启后仍原样可查）。"""
+    return service.get_handover(sheet_no)
 
 
 # ---------- 查询（重启后可查，继续领播、回报） ----------

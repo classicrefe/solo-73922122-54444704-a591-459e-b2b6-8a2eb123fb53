@@ -19,7 +19,12 @@
 | 计算期间照常领播/回报，补排以生效时状态为准 | 全部写操作走应用写锁 + `BEGIN IMMEDIATE` 事务 |
 | 迟到的完播回执 | 撤同片所有**未领**安排（`cancelled`）并腾出空档；已领照播 |
 | 补播报短 | 原空档仍算已用，片留在未完播清单，可再次补排 |
-| 重启可查、继续领播回报 | SQLite 持久化到 `/data/radio.db`（Docker 卷） |
+| 交接单时段左闭右开 | 签发区间为 `[start_sec, end_sec)`；只有起止秒完全相同才算续签，其余与已签时段有交集即 409 |
+| 交接明细按实播时间归段 | 首播、补播回报都入单，报短也入；每行给出安排号、片号与**裁剪到本段**的实播起止秒 |
+| 每张单收齐本段尚未入单的回报 | 签发事务内收集本段内、且此刻已落库的回报；同一续签链内同一回报只收一次 |
+| 原单可为空；迟到回报走补单 | 新时段签发原单（可 0 行）；同段续签仅有新增时才发关联原单的补单，无新增不重复发单 |
+| 整理明细不挡回报 | 签发与回报共用写锁：先提交的回报入本单，签发后才到的留待同段续签 |
+| 重启可查、继续领播回报 | SQLite 持久化到 `/data/radio.db`（Docker 卷）；交接单明细签发即冻结 |
 
 安排状态机：
 
@@ -59,6 +64,9 @@ RADIO_DB_PATH=./radio.db uvicorn app.main:app --reload --port 8000
 | POST | `/arrangements/{code}/claim` | 领播，返回播出号 |
 | POST | `/reports/first` | 首播回报（凭播出号） |
 | POST | `/reports/makeup` | 补播回报（凭安排号） |
+| POST | `/handovers` | 签发交接单（时段左闭右开；同段续签有新增才发补单） |
+| GET | `/handovers/{sheet_no}` | 凭单号查询交接单及冻结明细 |
+| GET | `/handovers?start_sec=&end_sec=` | 按时段列交接单（含续签补单） |
 | GET | `/pieces` / `/pieces/incomplete` | 片目 / 未完播片清单 |
 | GET | `/slots` | 空档及占用情况 |
 | GET | `/arrangements?status=pending` | 安排查询（可按状态过滤） |
@@ -85,9 +93,40 @@ curl -X POST localhost:8000/reports/makeup -H 'Content-Type: application/json' \
   -d '{"arrangement_code":"A0005","piece_id":"P02","actual_start":0,"actual_end":30}'
 ```
 
+## 交接单
+
+值班员按班次填起止秒签单，接班人凭单号查明细。
+
+```bash
+# 第一班 0-300 秒签原单：收齐本段已落库的首播/补播回报
+curl -X POST localhost:8000/handovers -H 'Content-Type: application/json' \
+  -d '{"start_sec":0,"end_sec":300,"operator":"值班甲"}'
+# -> {"sheet_no":"H0001","row_count":3,"rows":[...]}
+
+# 凭单号查询（重启后原样可查）
+curl localhost:8000/handovers/H0001
+
+# 交接后才到的回报：同段再次签发 -> 201，生成关联原单的补单
+curl -X POST localhost:8000/handovers -H 'Content-Type: application/json' \
+  -d '{"start_sec":0,"end_sec":300,"operator":"值班甲"}'
+# -> {"sheet_no":"H0002","is_supplement":true,"parent_sheet_no":"H0001", ...}
+
+# 再无新增时重复签发 -> 200，不重复发单，返回该段最新单
+curl -X POST localhost:8000/handovers -H 'Content-Type: application/json' \
+  -d '{"start_sec":0,"end_sec":300}'
+
+# 与已签时段部分/完全重叠但不是同一组起止秒 -> 409
+curl -X POST localhost:8000/handovers -H 'Content-Type: application/json' \
+  -d '{"start_sec":200,"end_sec":400}'
+```
+
+交接明细行：`arrangement_code`、`piece_id`、`report_kind`、`actual_start`、
+`actual_end`（已裁剪到本段半开区间）、`played_seconds`、`is_full`、`reported_at`。
+
 ## 测试
 
 ```bash
-.venv/bin/python -I tests/test_flows.py            # 全规则端到端（41 项断言）
+.venv/bin/python -I tests/test_flows.py            # 全规则端到端（45 项断言）
 .venv/bin/python -I tests/test_makeup_replace.py   # 补排替换与并发（12 项断言）
+.venv/bin/python -I tests/test_handover.py         # 交接单归单/续签/并发/持久化（46 项断言）
 ```

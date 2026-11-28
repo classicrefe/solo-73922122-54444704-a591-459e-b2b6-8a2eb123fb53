@@ -49,3 +49,13 @@ class MakeupReportIn(BaseModel):
     piece_id: str
     actual_start: int
     actual_end: int
+
+
+# ---------- handover slip ----------
+
+class HandoverIn(BaseModel):
+    """签发交接单：值班时段为左闭右开区间 [start_sec, end_sec)。"""
+    start_sec: int = Field(..., ge=0, examples=[0])
+    end_sec: int = Field(..., gt=0, examples=[28800])
+    operator: Optional[str] = Field(
+        None, description="值班员（可选，仅随单留存）", examples=["张值班"])
